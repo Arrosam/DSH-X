@@ -29,6 +29,7 @@ jobs:
       - name: Run the complete suite
         run: npm test
       - name: Build unpacked desktop and stage core (no publish)
+        id: package
         run: |
           npm run stage:core
           node scripts/pack.mjs --shell-stage-only
@@ -46,6 +47,11 @@ jobs:
           mkdir -p "$HOME" "$DSH_APP_DIR/core"
           cp -a release/core-stage "$DSH_APP_DIR/core/current"
           desktop="$PWD/release/eb/linux-unpacked/DSH"
+          sandbox="$PWD/release/eb/linux-unpacked/chrome-sandbox"
+          # The unpacked build skips the installer's normal sandbox permissions.
+          test -f "$sandbox" && test ! -L "$sandbox"
+          sudo chown root:root "$sandbox"
+          sudo chmod 4755 "$sandbox"
           runtime="$PWD/release/eb/linux-unpacked/resources/app/node/node"
           export SONAME_RUNTIME="$runtime"
           xvfb-run -a bash -eux -o pipefail -c '
@@ -71,7 +77,7 @@ jobs:
               method: "POST", headers: {"Content-Type": "application/json", Origin: BASE},
               body: JSON.stringify(payload), signal: AbortSignal.timeout(300_000)
             });
-            assert(result.ok, path + " HTTP " + result.status + ": " + (!result.ok ? (await result.text()).slice(0, 500).replace(/([?&]token=)[^&\\s]+/g, "$1[redacted]") : ""));
+            assert(result.ok, path + " HTTP " + result.status + ": " + (!result.ok ? (await result.text()).slice(0, 500).replace(/([?&]token=)[^&\s]+/g, "$1[redacted]") : ""));
             return result.json();
           }
           await retry(() => api("/api/state"));
@@ -125,6 +131,7 @@ jobs:
             wait "$pid"
           ' bash "$desktop" "$box"
       - name: Render two ordinary XLSX files and normalize their PNGs with bundled Node
+        if: ${{ !cancelled() && steps.package.outcome == 'success' }}
         timeout-minutes: 10
         run: |
           scratch="$(mktemp -d "$RUNNER_TEMP/office.XXXXXX")"
