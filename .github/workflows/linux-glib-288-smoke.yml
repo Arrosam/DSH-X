@@ -32,7 +32,7 @@ jobs:
         run: |
           npm run stage:core
           node scripts/pack.mjs --shell-stage-only
-          node node_modules/electron-builder/cli.js --linux --dir --publish never
+          node node_modules/electron-builder/cli.js --config electron-builder.config.mjs --linux --dir --publish never
           test -x release/eb/linux-unpacked/DSH
           test -x release/eb/linux-unpacked/resources/app/node/node
       - name: Start the packaged desktop, launch dsh and verify its executable
@@ -71,7 +71,7 @@ jobs:
               method: "POST", headers: {"Content-Type": "application/json", Origin: BASE},
               body: JSON.stringify(payload), signal: AbortSignal.timeout(300_000)
             });
-            assert(result.ok, path + " HTTP " + result.status);
+            assert(result.ok, path + " HTTP " + result.status + ": " + (!result.ok ? (await result.text()).slice(0, 500).replace(/([?&]token=)[^&\\s]+/g, "$1[redacted]") : ""));
             return result.json();
           }
           await retry(() => api("/api/state"));
