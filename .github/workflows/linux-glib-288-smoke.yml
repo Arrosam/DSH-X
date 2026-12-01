@@ -1,0 +1,126 @@
+name: Linux GLib 2.88 verification
+on:
+  push:
+    branches: ['test/linux-glib-288-smoke']
+permissions:
+  contents: read
+jobs:
+  smoke:
+    if: github.repository == 'Arrosam/DSH-X'
+    runs-on: ubuntu-26.04
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          ref: '56e15e9c30eaf98dccb17ec88dbe1cc4eabcb408'
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
+        with:
+          node-version: '24.22.3'
+      - name: Confirm runner and install build dependencies
+        run: |
+          test "$(git rev-parse HEAD)" = '56e15e9c30eaf98dccb17ec88dbe1cc4eabcb408'
+          cat /etc/os-release
+          grep -qx 'VERSION_ID="26.04"' /etc/os-release
+          dpkg-query -W libglib2.0-0t64 libgtk-3-0t64
+          dpkg-query -W -f='${Version}\n' libglib2.0-0t64 | grep -E '^2\.88\.'
+          command -v xvfb-run
+          npm ci --no-fund --no-audit
+      - name: Run the complete suite
+        run: npm test
+      - name: Build unpacked desktop and stage core (no publish)
+        run: |
+          npm run stage:core
+          node scripts/pack.mjs --shell-stage-only
+          node node_modules/electron-builder/cli.js --linux --dir --publish never
+          test -x release/eb/linux-unpacked/DSH
+          test -x release/eb/linux-unpacked/resources/app/node/node
+      - name: Start the packaged desktop, launch dsh and verify its executable
+        timeout-minutes: 12
+        run: |
+          box="$(mktemp -d "$RUNNER_TEMP/dshx.XXXXXX")"
+          export HOME="$box/home" XDG_CONFIG_HOME="$box/config" XDG_CACHE_HOME="$box/cache"
+          export DSH_APP_DIR="$box/data" PORT=37289
+          export DSH_HARNESS_VERSION=0.2.2-rc.5
+          export BASE="http://127.0.0.1:$PORT"
+          mkdir -p "$HOME" "$DSH_APP_DIR/core"
+          cp -a release/core-stage "$DSH_APP_DIR/core/current"
+          desktop="$PWD/release/eb/linux-unpacked/DSH"
+          runtime="$PWD/release/eb/linux-unpacked/resources/app/node/node"
+          export SONAME_RUNTIME="$runtime"
+          xvfb-run -a bash -eux -o pipefail -c '
+            "$1" --remote-debugging-port=39222 >"$2/desktop.log" 2>&1 &
+            pid=$!
+            trap "kill $pid 2>/dev/null || true; sed -E \"s/([?&]token=)[^&[:space:]]+/\1[redacted]/g\" \"$2/desktop.log\"" EXIT
+            node --input-type=module <<\EOF
+          import assert from "node:assert/strict";
+          import { readdir, readlink } from "node:fs/promises";
+          import { setTimeout as sleep } from "node:timers/promises";
+          const { BASE, DSH_HARNESS_VERSION: version, SONAME_RUNTIME: expected } = process.env;
+          async function retry(fn, deadline = 45_000) {
+            const end = Date.now() + deadline;
+            for (;;) {
+              try { return await fn(); } catch (error) {
+                if (Date.now() >= end) throw error;
+                await sleep(500);
+              }
+            }
+          }
+          async function api(path, payload) {
+            const result = await fetch(BASE + path, payload === undefined ? {signal: AbortSignal.timeout(5000)} : {
+              method: "POST", headers: {"Content-Type": "application/json", Origin: BASE},
+              body: JSON.stringify(payload), signal: AbortSignal.timeout(300_000)
+            });
+            assert(result.ok, path + " HTTP " + result.status);
+            return result.json();
+          }
+          await retry(() => api("/api/state"));
+          await retry(async () => {
+            const response = await fetch("http://127.0.0.1:39222/json/list", {signal: AbortSignal.timeout(3000)});
+            const pages = await response.json();
+            const target = pages.find(page => page.type === "page" && page.url.startsWith(BASE + "/"));
+            assert(target, "packaged desktop did not open the manager page");
+            const ws = new WebSocket(target.webSocketDebuggerUrl);
+            try {
+              const value = await new Promise((resolve, reject) => {
+                const timer = setTimeout(() => reject(new Error("CDP response timed out")), 2500);
+                ws.addEventListener("open", () => ws.send(JSON.stringify({
+                  id: 1, method: "Runtime.evaluate",
+                  params: {expression: "document.readyState === " + JSON.stringify("complete") + " && document.body.childElementCount > 0", returnByValue: true}
+                })));
+                ws.addEventListener("message", event => {
+                  try {
+                    const message = JSON.parse(event.data);
+                    if (message.id !== 1) return;
+                    clearTimeout(timer);
+                    resolve(message.result?.result?.value);
+                  } catch (error) { clearTimeout(timer); reject(error); }
+                });
+                ws.addEventListener("error", () => { clearTimeout(timer); reject(new Error("CDP connection failed")); });
+              });
+              assert.equal(value, true, "manager document has not loaded");
+            } finally { ws.close(); }
+          });
+          console.log("Desktop Manager opened and loaded in packaged Electron");
+          await api("/api/install", {version});
+          const {url} = await api("/api/start", {version, profile:"web"});
+          assert(url, "DSH web did not become ready");
+          const {instances} = await api("/api/state");
+          assert(instances.some(i => i.version === version && i.profile === "web" && i.status === "running"));
+          const binaries = await Promise.all((await readdir("/proc")).filter(x => /^\d+$/.test(x)).map(id =>
+            readlink("/proc/" + id + "/exe").then(path => ({id, path}), () => null)));
+          const pids = binaries.filter(x => x?.path === expected).map(x => x.id);
+          assert(pids.length, "running instance did not use bundled independent Node");
+          console.log("Actual DSH web instance is running on bundled Node");
+          await api("/api/stop", {version, profile:"web"});
+          await retry(async () => {
+            const {instances} = await api("/api/state");
+            assert(!instances.some(i => i.version === version && i.profile === "web" && i.status === "running"));
+            const live = await Promise.all(pids.map(id => readlink("/proc/" + id + "/exe").catch(() => null)));
+            assert(!live.includes(expected), "DSH bundled Node process still present");
+          });
+          await api("/api/quit", {});
+          EOF
+            timeout 15 bash -c "while kill -0 $pid 2>/dev/null; do sleep 0.3; done"
+            wait "$pid"
+          ' bash "$desktop" "$box"
