@@ -124,3 +124,69 @@ jobs:
             timeout 15 bash -c "while kill -0 $pid 2>/dev/null; do sleep 0.3; done"
             wait "$pid"
           ' bash "$desktop" "$box"
+      - name: Render two ordinary XLSX files and normalize their PNGs with bundled Node
+        timeout-minutes: 10
+        run: |
+          scratch="$(mktemp -d "$RUNNER_TEMP/office.XXXXXX")"
+          runtime="$PWD/release/eb/linux-unpacked/resources/app/node/node"
+          export ROOT_FIXTURE="$scratch"
+          cd "$scratch"
+          npm install --no-audit --no-fund --save-exact @deepseek-ai/dsh-attachment-local@0.2.2-rc.5 @deepseek-ai/libreoffice-kit@0.2.3 sharp@0.35.5
+          python3 -m venv "$scratch/py"
+          "$scratch/py/bin/pip" -q install 'openpyxl==3.1.5'
+          "$scratch/py/bin/python" <<'PY'
+          from openpyxl import Workbook
+          for book, headings, rows, cols in [
+            ('wide', ('Item', 'Quantity', 'Unit price', 'Total', 'Notes', 'Reference'), 8, 6),
+            ('tall', ('Test', 'Run', 'Result', 'Notes'), 22, 4),
+          ]:
+            wb = Workbook()
+            ws = wb.active
+            ws.title = 'Summary'
+            ws.append(headings)
+            for row in range(2, rows + 1):
+              ws.append([f'Fixture {row}'] + [row * n for n in range(1, cols)])
+            wb.save(f'{book}.xlsx')
+          PY
+          for spec in 'wide:A1:F8' 'tall:A1:D22'; do
+            book="${spec%%:*}"
+            "$runtime" node_modules/.bin/dsoffice render --input "$scratch/$book.xlsx" --output-dir "$scratch/$book" --sheet Summary --range "${spec#*:}" | tee "$book-render.log"
+          done
+          cat > normalize.mjs <<'JS'
+          import assert from "node:assert/strict";
+          import { readFile, readdir } from "node:fs/promises";
+          import path from "node:path";
+          import { prepareImageFile } from "@deepseek-ai/dsh-attachment-local";
+          import sharp from "sharp";
+          assert.equal(process.versions.electron, undefined);
+          assert.equal(process.versions.node, "24.22.3");
+          assert.equal(sharp.versions.sharp, "0.35.5");
+          assert.equal(sharp.versions.vips, "8.18.7");
+          const base = process.env.ROOT_FIXTURE;
+          for (const book of ["wide", "tall"]) {
+            const dir = path.join(base, book);
+            const entries = (await readdir(dir, {recursive: true})).filter(name => name.endsWith(".png"));
+            assert(entries.length > 0, `No PNG tiled output for ${book}`);
+            for (const tile of entries) {
+              const data = await readFile(path.join(dir, tile));
+              const source = await sharp(data).metadata();
+              assert.equal(source.format, "png");
+              assert(Math.max(source.width, source.height) > 200);
+              const limits = {maxImageBytes: 20 * 1024 * 1024, maxImagePixels: 64_000_000, maxImageDimension: 8192};
+              const policy = {maxPixels: 4_194_304, maxDimension: 200, maxBytes: 1024 * 1024};
+              const {ref, data: normalized} = await prepareImageFile({data, mediaType:"image/png", name:tile}, limits, policy);
+              assert(ref.width > 0 && ref.height > 0 && Math.max(ref.width, ref.height) <= 200);
+              assert(ref.originalDimensions);
+              const output = await sharp(normalized).metadata();
+              assert.deepEqual([output.width, output.height], [ref.width, ref.height]);
+              const stats = await sharp(normalized).stats();
+              assert(stats.channels.slice(0, 3).some(c => c.max - c.min > 16), "blank output");
+              console.log(book, [source.width, source.height], "→", [ref.width, ref.height]);
+            }
+          }
+          JS
+          for run in 1 2 3; do
+            "$runtime" normalize.mjs 2>"normalize-$run.stderr"
+            cat "normalize-$run.stderr"
+            if grep -Ei 'GLib(-GObject)?-(CRITICAL|WARNING)|g_object_(un)?ref' "normalize-$run.stderr"; then exit 1; fi
+          done
